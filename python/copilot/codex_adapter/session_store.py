@@ -20,6 +20,8 @@ class CodexRuntimeSessionRecord:
     updatedAt: str
     model: str | None = None
     reasoningEffort: str | None = None
+    # Additive optional field: records written before it still parse.
+    serviceTier: str | None = None
     codexHomeIdentity: str | None = None
     # Opaque per-tool metadata bags (v1.0.7 Tool.metadata), keyed by tool
     # name. Additive optional field: records written without it still parse.
@@ -54,6 +56,9 @@ def _parse_record(value: object) -> CodexRuntimeSessionRecord | None:
             if isinstance(value.get("reasoningEffort"), str)
             or value.get("reasoningEffort") is None
             else None
+        ),
+        serviceTier=(
+            value.get("serviceTier") if isinstance(value.get("serviceTier"), str) else None
         ),
         toolFingerprint=value["toolFingerprint"],
         codexHomeIdentity=value.get("codexHomeIdentity")

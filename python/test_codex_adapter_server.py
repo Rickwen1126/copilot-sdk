@@ -65,7 +65,11 @@ class FakeCodexGateway:
         if method == "thread/start":
             thread_id = f"thread-{self.next_thread}"
             self.next_thread += 1
-            return {"id": len(self.requests), "result": {"thread": {"id": thread_id}}}
+            result = {"thread": {"id": thread_id}}
+            if isinstance(params, dict) and isinstance(params.get("serviceTier"), str):
+                # Codex echoes the effective tier on ThreadStartResponse.
+                result["serviceTier"] = params["serviceTier"]
+            return {"id": len(self.requests), "result": result}
         if method in {"thread/resume", "turn/start", "thread/unsubscribe", "thread/archive"}:
             if method == "turn/start":
                 asyncio.create_task(self._complete_turn(params["threadId"]))
@@ -2041,3 +2045,116 @@ async def test_file_change_items_map_to_tool_and_workspace_events(adapter):
         assert "item/completed:fileChange" not in server.unmapped_events_summary()
     finally:
         await client.force_stop()
+
+
+@pytest.mark.asyncio
+async def test_service_tier_reaches_thread_start_and_every_turn(adapter):
+    server, fake = adapter
+    client = CopilotClient(connection=RuntimeConnection.for_uri(server.cli_url()))
+    await client.start()
+    try:
+        session = await client.create_session(
+            model="gpt-5.6-sol",
+            reasoning_effort="high",
+            service_tier="priority",
+            on_permission_request=PermissionHandler.approve_all,
+        )
+        thread_start = next(
+            params for method, params in fake.requests if method == "thread/start"
+        )
+        assert thread_start["serviceTier"] == "priority"
+
+        await session.send_and_wait("first turn", timeout=2)
+        await session.send_and_wait("second turn", timeout=2)
+        turn_starts = [params for method, params in fake.requests if method == "turn/start"]
+        assert [params["serviceTier"] for params in turn_starts] == ["priority", "priority"]
+        assert server.summary()["sessions"][0]["serviceTier"] == "priority"
+
+        created = next(
+            entry
+            for entry in server.summary()["semanticLog"]
+            if (entry["category"], entry["event"]) == ("session.lifecycle", "created")
+        )
+        assert created["data"]["serviceTier"] == "priority"
+        assert created["data"]["effectiveServiceTier"] == "priority"
+        started = [
+            entry
+            for entry in server.summary()["semanticLog"]
+            if (entry["category"], entry["event"]) == ("turn.lifecycle", "started")
+        ]
+        assert started and all(entry["data"]["serviceTier"] == "priority" for entry in started)
+    finally:
+        await client.force_stop()
+
+
+@pytest.mark.asyncio
+async def test_service_tier_is_not_sent_when_unset(adapter):
+    server, fake = adapter
+    client = CopilotClient(connection=RuntimeConnection.for_uri(server.cli_url()))
+    await client.start()
+    try:
+        session = await client.create_session(
+            model="gpt-5.4",
+            on_permission_request=PermissionHandler.approve_all,
+        )
+        await session.send_and_wait("turn", timeout=2)
+        thread_start = next(
+            params for method, params in fake.requests if method == "thread/start"
+        )
+        turn_start = next(params for method, params in fake.requests if method == "turn/start")
+        assert "serviceTier" not in thread_start
+        assert "serviceTier" not in turn_start
+        assert server.summary()["sessions"][0]["serviceTier"] is None
+    finally:
+        await client.force_stop()
+
+
+@pytest.mark.asyncio
+async def test_service_tier_survives_adapter_restart(tmp_path):
+    store_path = str(tmp_path / "sessions.json")
+    first_gateway = FakeCodexGateway()
+    first_server = CodexCopilotAdapterServer(
+        CodexAdapterOptions(runtime_session_store_path=store_path),
+        gateway=first_gateway,
+    )
+    await first_server.start()
+    first_client = CopilotClient(connection=RuntimeConnection.for_uri(first_server.cli_url()))
+    await first_client.start()
+    session = await first_client.create_session(
+        model="gpt-5.6-sol",
+        service_tier="priority",
+        on_permission_request=PermissionHandler.approve_all,
+    )
+    session_id = session.session_id
+    await session.disconnect()
+    await first_client.force_stop()
+    await first_server.stop()
+    stored = json.loads(Path(store_path).read_text(encoding="utf-8"))
+    assert "priority" in json.dumps(stored)
+
+    second_gateway = FakeCodexGateway()
+    second_server = CodexCopilotAdapterServer(
+        CodexAdapterOptions(runtime_session_store_path=store_path),
+        gateway=second_gateway,
+    )
+    await second_server.start()
+    second_client = CopilotClient(connection=RuntimeConnection.for_uri(second_server.cli_url()))
+    await second_client.start()
+    try:
+        resumed = await second_client.resume_session(
+            session_id,
+            model="gpt-5.6-sol",
+            on_permission_request=PermissionHandler.approve_all,
+        )
+        resume = next(
+            params for method, params in second_gateway.requests if method == "thread/resume"
+        )
+        assert resume["serviceTier"] == "priority"
+        await resumed.send_and_wait("Continue after adapter restart.", timeout=2)
+        turn_start = next(
+            params for method, params in second_gateway.requests if method == "turn/start"
+        )
+        assert turn_start["serviceTier"] == "priority"
+    finally:
+        await second_client.force_stop()
+        await second_server.stop()

@@ -144,6 +144,9 @@ class SessionState:
     reasoning_effort: str | None
     tools: list[ToolDescriptor]
     last_event_id: str | None = None
+    # Codex app-server service tier id (for example ``priority``); None keeps
+    # the account/model default. Sent on thread start/resume and every turn.
+    service_tier: str | None = None
     events: list[dict[str, Any]] = field(default_factory=list)
     attached_connection_ids: set[str] = field(default_factory=set)
     resume_count: int = 0
@@ -699,6 +702,7 @@ class CodexCopilotAdapterServer:
                     "cwd": session.cwd,
                     "model": session.model,
                     "reasoningEffort": session.reasoning_effort,
+                    "serviceTier": session.service_tier,
                     "eventCount": len(session.events),
                     "attachedConnectionCount": len(session.attached_connection_ids),
                     "tools": [
@@ -838,6 +842,17 @@ class CodexCopilotAdapterServer:
         value = params.get("reasoningEffort")
         return value if isinstance(value, str) else None
 
+    @staticmethod
+    def _service_tier_from_params(params: dict[str, Any]) -> str | None:
+        value = params.get("serviceTier")
+        return value if isinstance(value, str) and value.strip() else None
+
+    @staticmethod
+    def _effective_service_tier(response: dict[str, Any]) -> str | None:
+        result = response.get("result")
+        value = result.get("serviceTier") if _is_record(result) else None
+        return value if isinstance(value, str) else None
+
     def _record_concurrent_workspace_threads(
         self, session: SessionState, operation: Literal["create", "resume"]
     ) -> None:
@@ -877,6 +892,7 @@ class CodexCopilotAdapterServer:
         created_at = _now_iso()
         model = params.get("model") if isinstance(params.get("model"), str) else self.options.model
         reasoning_effort = self._reasoning_effort_from_params(params)
+        service_tier = self._service_tier_from_params(params)
         tools = tool_descriptors_from_session_create_params(params)
         dynamic_tools = dynamic_tools_from_descriptors(tools)
         thread_params: dict[str, Any] = {
@@ -897,6 +913,8 @@ class CodexCopilotAdapterServer:
             thread_params["baseInstructions"] = base_instructions
         if dynamic_tools:
             thread_params["dynamicTools"] = dynamic_tools
+        if service_tier:
+            thread_params["serviceTier"] = service_tier
         response = await self.codex.request("thread/start", thread_params)
         if response.get("error"):
             raise RuntimeError(response["error"].get("message", "thread/start failed"))
@@ -917,6 +935,7 @@ class CodexCopilotAdapterServer:
             reasoning_effort=reasoning_effort,
             tools=tools,
             attached_connection_ids={connection_id},
+            service_tier=service_tier,
         )
         self.sessions[session_id] = session
         self.thread_to_session[thread_id] = session_id
@@ -931,6 +950,8 @@ class CodexCopilotAdapterServer:
                 "cwd": cwd,
                 "model": model,
                 "reasoningEffort": reasoning_effort,
+                "serviceTier": service_tier,
+                "effectiveServiceTier": self._effective_service_tier(response),
                 "toolCount": len(tools),
             },
         )
@@ -950,6 +971,7 @@ class CodexCopilotAdapterServer:
                     "copilotVersion": "codex-copilot-adapter",
                     "selectedModel": model,
                     "reasoningEffort": session.reasoning_effort,
+                    "serviceTier": session.service_tier,
                     "context": {"cwd": cwd},
                 },
             ),
@@ -1007,19 +1029,21 @@ class CodexCopilotAdapterServer:
         )
         if "reasoningEffort" in params:
             session.reasoning_effort = reasoning_effort
+        if "serviceTier" in params:
+            session.service_tier = self._service_tier_from_params(params)
         session.resume_count += 1
         self.thread_to_session[session.thread_id] = session.session_id
-        response = await self.codex.request(
-            "thread/resume",
-            {
-                "threadId": session.thread_id,
-                "cwd": session.cwd,
-                "approvalPolicy": self.options.approval_policy,
-                "approvalsReviewer": self.options.approvals_reviewer,
-                "sandbox": codex_thread_sandbox_mode(self.options.sandbox_mode),
-                "initialTurnsPage": {"limit": 50, "sortDirection": "desc", "itemsView": "summary"},
-            },
-        )
+        resume_params: dict[str, Any] = {
+            "threadId": session.thread_id,
+            "cwd": session.cwd,
+            "approvalPolicy": self.options.approval_policy,
+            "approvalsReviewer": self.options.approvals_reviewer,
+            "sandbox": codex_thread_sandbox_mode(self.options.sandbox_mode),
+            "initialTurnsPage": {"limit": 50, "sortDirection": "desc", "itemsView": "summary"},
+        }
+        if session.service_tier:
+            resume_params["serviceTier"] = session.service_tier
+        response = await self.codex.request("thread/resume", resume_params)
         if response.get("error"):
             raise RuntimeError(response["error"].get("message", "thread/resume failed"))
         self.session_store.upsert(self._session_record_from_session(session, _now_iso()))
@@ -1034,6 +1058,8 @@ class CodexCopilotAdapterServer:
                 "cwd": session.cwd,
                 "model": session.model or self.options.model,
                 "reasoningEffort": session.reasoning_effort,
+                "serviceTier": session.service_tier,
+                "effectiveServiceTier": self._effective_service_tier(response),
                 "eventCount": event_count,
                 "alreadyInUse": already_in_use,
                 "toolCount": len(session.tools),
@@ -1189,6 +1215,7 @@ class CodexCopilotAdapterServer:
                 "promptChars": len(prompt),
                 "model": session.model or self.options.model,
                 "reasoningEffort": session.reasoning_effort,
+                "serviceTier": session.service_tier,
                 "attachmentCount": len(attachments) if isinstance(attachments, list) else 0,
                 "inputCount": len(turn_input),
             },
@@ -1207,6 +1234,10 @@ class CodexCopilotAdapterServer:
             # Codex app-server v2 TurnStartParams names this `effort`; a
             # `reasoningEffort` key is ignored and the model default is used.
             turn_params["effort"] = session.reasoning_effort
+        if session.service_tier:
+            # TurnStartParams.serviceTier overrides this and later turns; sending
+            # it every turn keeps the tier after adapter restarts and resumes.
+            turn_params["serviceTier"] = session.service_tier
         response = await self.codex.request("turn/start", turn_params)
         if response.get("error"):
             raise RuntimeError(response["error"].get("message", "turn/start failed"))
@@ -1296,6 +1327,7 @@ class CodexCopilotAdapterServer:
             cwd=session.cwd,
             model=session.model,
             reasoningEffort=session.reasoning_effort,
+            serviceTier=session.service_tier,
             toolFingerprint=tool_fingerprint_from_descriptors(session.tools),
             toolMetadata=tool_metadata_from_descriptors(session.tools),
             codexHomeIdentity=self.options.codex_home,
@@ -1320,6 +1352,11 @@ class CodexCopilotAdapterServer:
                 else record.reasoningEffort
             ),
             tools=tools,
+            service_tier=(
+                self._service_tier_from_params(params)
+                if "serviceTier" in params
+                else record.serviceTier
+            ),
         )
 
     def _create_session_event(

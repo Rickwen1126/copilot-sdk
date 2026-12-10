@@ -1937,6 +1937,7 @@ class CopilotClient:
         reasoning_effort: ReasoningEffort | None = None,
         reasoning_summary: ReasoningSummary | None = None,
         context_tier: ContextTier | None = None,
+        service_tier: str | None = None,
         tools: list[Tool] | None = None,
         system_message: SystemMessageConfig | None = None,
         tool_search: ToolSearchConfig | None = None,
@@ -2018,6 +2019,9 @@ class CopilotClient:
             session_id: Optional session ID. If not provided, a UUID is generated.
             client_name: Optional client name for identification.
             reasoning_effort: Reasoning effort level for the model.
+            service_tier: Optional backend service tier id (for example the
+                Codex app-server ``priority`` tier). Forwarded as
+                ``serviceTier``; backends that do not know it ignore it.
             reasoning_summary: Reasoning summary mode for supported models.
                 Use ``"none"`` to suppress summary output regardless of whether
                 reasoning is enabled.
@@ -2216,6 +2220,8 @@ class CopilotClient:
             payload["reasoningEffort"] = reasoning_effort
         if reasoning_summary:
             payload["reasoningSummary"] = reasoning_summary
+        if service_tier:
+            payload["serviceTier"] = service_tier
         if context_tier:
             payload["contextTier"] = context_tier
         if tool_defs:
@@ -2609,6 +2615,7 @@ class CopilotClient:
         reasoning_effort: ReasoningEffort | None = None,
         reasoning_summary: ReasoningSummary | None = None,
         context_tier: ContextTier | None = None,
+        service_tier: str | None = None,
         tools: list[Tool] | None = None,
         system_message: SystemMessageConfig | None = None,
         tool_search: ToolSearchConfig | None = None,
@@ -2691,6 +2698,9 @@ class CopilotClient:
             model: The model to use for the resumed session.
             client_name: Optional client name for identification.
             reasoning_effort: Reasoning effort level for the model.
+            service_tier: Optional backend service tier id (for example the
+                Codex app-server ``priority`` tier). Forwarded as
+                ``serviceTier``; backends that do not know it ignore it.
             reasoning_summary: Reasoning summary mode for supported models.
                 Use ``"none"`` to suppress summary output regardless of whether
                 reasoning is enabled.
@@ -2890,6 +2900,8 @@ class CopilotClient:
             payload["reasoningEffort"] = reasoning_effort
         if reasoning_summary:
             payload["reasoningSummary"] = reasoning_summary
+        if service_tier:
+            payload["serviceTier"] = service_tier
         if context_tier:
             payload["contextTier"] = context_tier
         if tool_defs:

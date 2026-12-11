@@ -47,6 +47,10 @@ DEFAULT_FALLBACK_WORKSPACE_PARENT = os.path.join(
 )
 SEMANTIC_PREVIEW_MAX_STRING_CHARS = 240
 SEMANTIC_PREVIEW_MAX_ITEMS = 8
+# Thread settings are a small, fixed record whose later fields (effort, serviceTier)
+# are what readers need; keep them whole. Secret redaction still applies per key.
+SETTINGS_PREVIEW_MAX_ITEMS = 32
+SETTINGS_METHODS = frozenset({"thread/settings/updated"})
 SEMANTIC_PREVIEW_MAX_DEPTH = 4
 REDACTED_PREVIEW = "[redacted]"
 TRUNCATED_PREVIEW = "[truncated]"
@@ -277,7 +281,9 @@ def _looks_like_secret_string(value: str) -> bool:
     return len(stripped) > 120 and not any(char.isspace() for char in stripped)
 
 
-def _preview_value(value: Any, *, depth: int = 0) -> tuple[Any, bool, bool]:
+def _preview_value(
+    value: Any, *, depth: int = 0, max_items: int = SEMANTIC_PREVIEW_MAX_ITEMS
+) -> tuple[Any, bool, bool]:
     if depth >= SEMANTIC_PREVIEW_MAX_DEPTH:
         return TRUNCATED_PREVIEW, False, True
 
@@ -286,20 +292,20 @@ def _preview_value(value: Any, *, depth: int = 0) -> tuple[Any, bool, bool]:
         truncated = False
         preview: dict[str, Any] = {}
         items = list(value.items())
-        for key, item in items[:SEMANTIC_PREVIEW_MAX_ITEMS]:
+        for key, item in items[:max_items]:
             key_text = str(key)
             if _is_sensitive_key(key):
                 preview[key_text] = REDACTED_PREVIEW
                 redacted = True
                 continue
             item_preview, item_redacted, item_truncated = _preview_value(
-                item, depth=depth + 1
+                item, depth=depth + 1, max_items=max_items
             )
             preview[key_text] = item_preview
             redacted = redacted or item_redacted
             truncated = truncated or item_truncated
-        if len(items) > SEMANTIC_PREVIEW_MAX_ITEMS:
-            preview["..."] = f"{len(items) - SEMANTIC_PREVIEW_MAX_ITEMS} more keys"
+        if len(items) > max_items:
+            preview["..."] = f"{len(items) - max_items} more keys"
             truncated = True
         return preview, redacted, truncated
 
@@ -307,15 +313,15 @@ def _preview_value(value: Any, *, depth: int = 0) -> tuple[Any, bool, bool]:
         redacted = False
         truncated = False
         preview_items = []
-        for item in list(value)[:SEMANTIC_PREVIEW_MAX_ITEMS]:
+        for item in list(value)[:max_items]:
             item_preview, item_redacted, item_truncated = _preview_value(
-                item, depth=depth + 1
+                item, depth=depth + 1, max_items=max_items
             )
             preview_items.append(item_preview)
             redacted = redacted or item_redacted
             truncated = truncated or item_truncated
-        if len(value) > SEMANTIC_PREVIEW_MAX_ITEMS:
-            preview_items.append(f"... {len(value) - SEMANTIC_PREVIEW_MAX_ITEMS} more items")
+        if len(value) > max_items:
+            preview_items.append(f"... {len(value) - max_items} more items")
             truncated = True
         return preview_items, redacted, truncated
 
@@ -335,8 +341,10 @@ def _preview_value(value: Any, *, depth: int = 0) -> tuple[Any, bool, bool]:
     return text, False, False
 
 
-def _preview_fields(prefix: str, value: Any) -> dict[str, Any]:
-    preview, redacted, truncated = _preview_value(value)
+def _preview_fields(
+    prefix: str, value: Any, *, max_items: int = SEMANTIC_PREVIEW_MAX_ITEMS
+) -> dict[str, Any]:
+    preview, redacted, truncated = _preview_value(value, max_items=max_items)
     return {
         f"{prefix}Preview": preview,
         f"{prefix}PreviewRedacted": redacted,
@@ -1474,6 +1482,9 @@ class CodexCopilotAdapterServer:
         and safe.
         """
         self._count_unmapped_codex_event(method, params, reason)
+        items_cap = (
+            SETTINGS_PREVIEW_MAX_ITEMS if method in SETTINGS_METHODS else SEMANTIC_PREVIEW_MAX_ITEMS
+        )
         turn = params.get("turn") if _is_record(params.get("turn")) else {}
         item = params.get("item") if _is_record(params.get("item")) else {}
         turn_id = (
@@ -1506,7 +1517,7 @@ class CodexCopilotAdapterServer:
             "itemType": item.get("type") if isinstance(item.get("type"), str) else None,
             "itemId": item_id,
             "toolCallId": tool_call_id,
-            **_preview_fields("params", params),
+            **_preview_fields("params", params, max_items=items_cap),
         }
         self._record_semantic(
             "codex.raw",
@@ -1519,7 +1530,7 @@ class CodexCopilotAdapterServer:
                 "itemType": item.get("type") if isinstance(item.get("type"), str) else None,
                 "itemId": item_id,
                 "toolCallId": tool_call_id,
-                **_preview_fields("params", params),
+                **_preview_fields("params", params, max_items=items_cap),
             },
         )
         self._emit_codex_session_event(session, "codex.raw", payload, ephemeral=True)
